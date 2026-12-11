@@ -65,6 +65,9 @@ export class RoomHub {
     if (jpeg[0] !== 0xff || jpeg[1] !== 0xd8) return;
     this.latestFrame = message.slice(0);
     this.latestFrameAt = Date.now();
+    // Acknowledge only accepted JPEG frames. The Android indicator must not
+    // mistake data queued locally for frames that reached Cloudflare.
+    try { ws.send('ACK:' + message.byteLength); } catch {}
     for (const viewer of this.ctx.getWebSockets('viewer')) { try { viewer.send(message); } catch {} }
   }
   webSocketClose(ws, code, reason) {
