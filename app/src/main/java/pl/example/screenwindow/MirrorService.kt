@@ -626,7 +626,7 @@ class MirrorService : Service() {
             override fun onMessage(webSocket: WebSocket, text: String) {
                 if (streamSocket !== webSocket || !text.startsWith("ACK:")) return
                 val length = text.substringAfter("ACK:").toLongOrNull() ?: return
-                if (length in 4..600000) {
+                if (length in 4L..600000L) {
                     acknowledgedBytes.addAndGet(length)
                     lastAcknowledgementMs = SystemClock.elapsedRealtime()
                 }
