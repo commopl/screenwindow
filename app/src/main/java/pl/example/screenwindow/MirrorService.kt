@@ -48,6 +48,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import kotlin.math.max
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.min
 
 /**
@@ -81,6 +82,13 @@ class MirrorService : Service() {
     @Volatile private var streamConnected = false
     private var streamRetry: Runnable? = null
     private var streamRetryCount = 0
+    private val acknowledgedBytes = AtomicLong(0L)
+    @Volatile private var lastAcknowledgementMs = 0L
+    private var streamStatusView: TextView? = null
+    private var streamBubbleView: TextView? = null
+    private var streamStatusTick: Runnable? = null
+    private var lastStatusSampleMs = 0L
+    private var indicatorBlink = false
     private var streamRoom = ""
     private var lastFrameTime = 0L
     private var overlay: FrameLayout? = null
@@ -318,7 +326,26 @@ class MirrorService : Service() {
         header.addView(controlButton("+") { updateWindowSize((layout.width * 1.22f).toInt()) })
         header.addView(controlButton("×") { stopSelf() })
         panel.addView(header, LinearLayout.LayoutParams(-1, barHeight))
-        panel.addView(preview, LinearLayout.LayoutParams(-1, 0, 1f))
+        val previewBox = FrameLayout(this)
+        previewBox.addView(preview, FrameLayout.LayoutParams(-1, -1))
+        streamStatusView = TextView(this).apply {
+            text = "○ Łączenie · 0 kb/s"
+            textSize = 12f
+            setTextColor(Color.WHITE)
+            setPadding(dp(8), dp(5), dp(8), dp(5))
+            background = GradientDrawable().apply {
+                setColor(0xDD101D2A.toInt())
+                cornerRadius = dp(6).toFloat()
+            }
+            maxLines = 2
+        }.also { status ->
+            previewBox.addView(status, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.START).apply {
+                leftMargin = dp(6)
+                bottomMargin = dp(6)
+            })
+        }
+        streamBubbleView = bubble
+        panel.addView(previewBox, LinearLayout.LayoutParams(-1, 0, 1f))
         frame.addView(panel, FrameLayout.LayoutParams(-1, -1))
         frame.addView(bubble, FrameLayout.LayoutParams(dp(58), dp(58), Gravity.CENTER))
 
@@ -507,6 +534,7 @@ class MirrorService : Service() {
 
         windowManager.addView(frame, layout)
         updateWindowSize(initialWidth)
+        startStatusIndicator()
     }
 
     // An interrupted mobile connection must reconnect without restarting MediaProjection.
@@ -524,6 +552,48 @@ class MirrorService : Service() {
             Log.i(TAG, "Retrying stream in ${delayMs}ms")
             handler.postDelayed(retry, delayMs)
         }
+    }
+
+    private fun startStatusIndicator() {
+        streamStatusTick?.let { handler.removeCallbacks(it) }
+        lastStatusSampleMs = SystemClock.elapsedRealtime()
+        val ticker = object : Runnable {
+            override fun run() {
+                if (stopping) return
+                val now = SystemClock.elapsedRealtime()
+                val elapsedMs = (now - lastStatusSampleMs).coerceAtLeast(1L)
+                val confirmedBytes = acknowledgedBytes.getAndSet(0)
+                val kbps = confirmedBytes * 8L / elapsedMs
+                lastStatusSampleMs = now
+                val receiving = streamConnected && lastAcknowledgementMs > 0L &&
+                    now - lastAcknowledgementMs < 3000L
+                indicatorBlink = !indicatorBlink
+                val connectedText = when {
+                    receiving -> "DOCHODZI DO CHMURY"
+                    streamConnected -> "POŁĄCZONO · BRAK KLATEK"
+                    else -> "ROZŁĄCZONO"
+                }
+                val dot = if (receiving && indicatorBlink) "●" else "○"
+                val color = when {
+                    receiving -> Color.rgb(75, 225, 135)
+                    streamConnected -> Color.rgb(255, 196, 79)
+                    else -> Color.rgb(255, 111, 111)
+                }
+                streamStatusView?.apply {
+                    text = "$dot $connectedText\n$kbps kb/s"
+                    setTextColor(color)
+                }
+                streamBubbleView?.apply {
+                    text = dot
+                    textSize = 31f
+                    setTextColor(color)
+                    contentDescription = "$connectedText, $kbps kb/s. Dotknij, by otworzyć podgląd."
+                }
+                handler.postDelayed(this, 1000L)
+            }
+        }
+        streamStatusTick = ticker
+        handler.post(ticker)
     }
 
     private fun connectStream() {
@@ -548,8 +618,18 @@ class MirrorService : Service() {
                     return
                 }
                 streamConnected = true
+                lastAcknowledgementMs = 0L
+                acknowledgedBytes.set(0L)
                 handler.post { streamRetryCount = 0 }
                 Log.i(TAG, "Remote stream publisher connected")
+            }
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                if (streamSocket !== webSocket || !text.startsWith("ACK:")) return
+                val length = text.substringAfter("ACK:").toLongOrNull() ?: return
+                if (length in 4..600000) {
+                    acknowledgedBytes.addAndGet(length)
+                    lastAcknowledgementMs = SystemClock.elapsedRealtime()
+                }
             }
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 if (stopping || streamSocket !== webSocket) return
@@ -653,6 +733,10 @@ class MirrorService : Service() {
 
     override fun onDestroy() {
         stopping = true
+        streamStatusTick?.let { handler.removeCallbacks(it) }
+        streamStatusTick = null
+        streamStatusView = null
+        streamBubbleView = null
         streamRetry?.let { handler.removeCallbacks(it) }
         streamRetry = null
         streamConnected = false
