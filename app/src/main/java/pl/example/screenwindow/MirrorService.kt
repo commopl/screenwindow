@@ -77,7 +77,10 @@ class MirrorService : Service() {
     private var encoderThread: HandlerThread? = null
     private var encoderHandler: Handler? = null
     private var streamClient: OkHttpClient? = null
-    private var streamSocket: WebSocket? = null
+    @Volatile private var streamSocket: WebSocket? = null
+    @Volatile private var streamConnected = false
+    private var streamRetry: Runnable? = null
+    private var streamRetryCount = 0
     private var streamRoom = ""
     private var lastFrameTime = 0L
     private var overlay: FrameLayout? = null
@@ -506,25 +509,60 @@ class MirrorService : Service() {
         updateWindowSize(initialWidth)
     }
 
+    // An interrupted mobile connection must reconnect without restarting MediaProjection.
+    private fun scheduleStreamReconnect() {
+        handler.post {
+            if (stopping || streamRetry != null) return@post
+            streamConnected = false
+            val delayMs = (1000L * (1L shl streamRetryCount.coerceAtMost(5))).coerceAtMost(30000L)
+            streamRetryCount++
+            val retry = Runnable {
+                streamRetry = null
+                if (!stopping) connectStream()
+            }
+            streamRetry = retry
+            Log.i(TAG, "Retrying stream in ${delayMs}ms")
+            handler.postDelayed(retry, delayMs)
+        }
+    }
+
     private fun connectStream() {
+        if (stopping) return
         if (!streamRoom.matches(Regex("[a-fA-F0-9]{32}"))) {
             Log.w(TAG, "Invalid stream room code; remote streaming disabled")
             return
         }
-        val client = OkHttpClient.Builder().pingInterval(20, java.util.concurrent.TimeUnit.SECONDS).build()
-        streamClient = client
+        streamConnected = false
+        // Cancel the previous socket so the remote room can accept the new publisher.
+        streamSocket?.cancel()
+        val client = streamClient ?: OkHttpClient.Builder()
+            .pingInterval(20, java.util.concurrent.TimeUnit.SECONDS)
+            .build().also { streamClient = it }
         val request = Request.Builder()
             .url("wss://screenwindow-stream.dam-mniamx.workers.dev/ws/$streamRoom?role=publish")
             .build()
         streamSocket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                Log.i(TAG, "Remote player connected")
+                if (stopping || streamSocket !== webSocket) {
+                    webSocket.close(1000, "Inactive session")
+                    return
+                }
+                streamConnected = true
+                handler.post { streamRetryCount = 0 }
+                Log.i(TAG, "Remote stream publisher connected")
             }
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                Log.e(TAG, "Stream connection failed", t)
+                if (stopping || streamSocket !== webSocket) return
+                Log.e(TAG, "Stream connection failed (HTTP ${response?.code})", t)
+                scheduleStreamReconnect()
+            }
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(1000, "Closing")
             }
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                Log.i(TAG, "Stream socket closed: $reason")
+                if (stopping || streamSocket !== webSocket) return
+                Log.w(TAG, "Stream socket closed ($code): $reason")
+                scheduleStreamReconnect()
             }
         })
     }
@@ -565,8 +603,11 @@ class MirrorService : Service() {
                         frame.compress(Bitmap.CompressFormat.JPEG, qualityJpeg, output)
                     }
                     val bytes = output.toByteArray()
-                    if (bytes.size <= 600_000) {
-                        streamSocket?.send(ByteString.of(*bytes))
+                    if (bytes.size <= 600_000 && streamConnected) {
+                        val socket = streamSocket
+                        if (socket != null && !socket.send(ByteString.of(*bytes))) {
+                            scheduleStreamReconnect()
+                        }
                     }
                     handler.post { imageView?.setImageBitmap(frame) }
                 } else {
@@ -612,6 +653,20 @@ class MirrorService : Service() {
 
     override fun onDestroy() {
         stopping = true
+        streamRetry?.let { handler.removeCallbacks(it) }
+        streamRetry = null
+        streamConnected = false
+        runCatching { streamSocket?.close(1000, "Capture stopped") }
+        streamSocket = null
+        runCatching { streamClient?.connectionPool?.evictAll() }
+        runCatching { streamClient?.dispatcher?.executorService?.shutdown() }
+        streamClient = null
+        imageReader?.setOnImageAvailableListener(null, null)
+        runCatching { imageReader?.close() }
+        imageReader = null
+        encoderThread?.quitSafely()
+        encoderThread = null
+        encoderHandler = null
         runCatching { virtualDisplay?.release() }
         virtualDisplay = null
         runCatching { previewSurface?.release() }
